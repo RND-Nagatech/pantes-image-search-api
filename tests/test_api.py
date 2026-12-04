@@ -16,6 +16,7 @@ class FakeSearch:
         return SearchResponse(
             query_id="test-query", latency_ms=12.5, model_version="fake@v1", index_version="test-v1",
             results=results[offset:offset + page_size], page_size=page_size, offset=offset,
+            total_results=len(results),
             has_more=offset + page_size < len(results),
             next_offset=offset + page_size if offset + page_size < len(results) else None,
             similarity_threshold=0.60 if threshold is None else threshold,
@@ -55,7 +56,7 @@ def test_search_and_local_image_without_external_services(monkeypatch, tmp_path)
 def test_product_details_uses_center_database_and_decrypts_name(monkeypatch):
     key = "abc"
     database = {
-        "tm_barang": FakeCollection([{"kode_barcode": "00000001", "kode_dept": "CN", "stock_on_hand": 0}]),
+        "tm_barang": FakeCollection([{"kode_barcode": "00000001", "kode_dept": "CN", "stock_on_hand": 1}]),
         "tm_dept": FakeCollection([{"kode_dept": "CN", "nama_dept": encrypt_legacy_ascii("Cincin", key)}]),
     }
     monkeypatch.setattr(main, "_center_database", lambda: database)
@@ -70,8 +71,8 @@ def test_product_details_uses_center_database_and_decrypts_name(monkeypatch):
     assert payload["requested_count"] == 3
     assert payload["deduplicated_count"] == 2
     assert payload["results"][0] == {
-        "barcode": "00000001", "status": "ok", "total_items": 1,
-        "items": [{"kode_dept": "CN", "nama_jenis": "Cincin", "stock_on_hand": 0}],
+        "barcode": "00000001", "status": "ok", "total_items": 1, "total_stock": 1,
+        "items": [{"kode_dept": "CN", "nama_jenis": "Cincin", "stock_on_hand": 1}],
     }
     assert payload["results"][1]["status"] == "not_found"
 
@@ -120,6 +121,7 @@ def test_invalid_upload_is_rejected():
 
 
 def test_boots_degraded_before_catalog_is_indexed(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.settings, "qdrant_url", None)
     monkeypatch.setattr(main.settings, "qdrant_path", str(tmp_path / "qdrant"))
     monkeypatch.setattr(main.settings, "qdrant_collection", "test_images")
     with TestClient(main.create_app(load_models_on_startup=True)) as client:

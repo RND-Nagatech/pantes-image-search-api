@@ -4,7 +4,35 @@ import numpy as np
 from qdrant_client import models
 
 from app.image_utils import PREPROCESSING_VERSION
-from app.qdrant_store import QdrantStore
+from app.qdrant_store import QdrantStore, create_qdrant_client
+
+
+def test_remote_qdrant_client_configuration(monkeypatch):
+    import qdrant_client
+
+    received = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            received.update(kwargs)
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeClient)
+    create_qdrant_client(
+        path="unused-local-path",
+        url="http://127.0.0.1:6333",
+        api_key="test-key",
+        prefer_grpc=True,
+        grpc_port=6334,
+        timeout=30,
+    )
+
+    assert received == {
+        "url": "http://127.0.0.1:6333",
+        "api_key": "test-key",
+        "prefer_grpc": True,
+        "grpc_port": 6334,
+        "timeout": 30,
+    }
 
 
 def test_embedded_qdrant_search_and_model_guard(tmp_path):
@@ -47,6 +75,8 @@ def test_similarity_ignores_department_metadata(tmp_path):
         query = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         assert [barcode for barcode, _ in store.search(query, 10, score_threshold=0.75)] == ["a", "b"]
         assert [barcode for barcode, _ in store.search(query, 1, offset=1, score_threshold=0.75)] == ["b"]
+        assert [barcode for barcode, _ in store.search_all(query, score_threshold=0.75)] == ["a", "b"]
+        assert [barcode for barcode, _ in store.search_all(query, score_threshold=0.95)] == ["a"]
         store.client.set_payload("visual_only", payload={"kode_dept": "unrelated"}, points=[1, 2, 3])
         assert [barcode for barcode, _ in store.search(query, 10, score_threshold=0.75)] == ["a", "b"]
     finally:

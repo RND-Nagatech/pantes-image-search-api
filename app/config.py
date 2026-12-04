@@ -1,9 +1,18 @@
+from pathlib import Path
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_IMAGE_DIR = BACKEND_ROOT.parent / "diamond"
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="APP_")
+    model_config = SettingsConfigDict(
+        env_file=str(BACKEND_ROOT / ".env"),
+        env_prefix="APP_",
+    )
 
     app_name: str = "Jewelry Image Search"
     app_version: str = "0.1.0"
@@ -12,11 +21,16 @@ class Settings(BaseSettings):
     model_revision: str | None = None
     device: str = Field(default="auto", description="auto|cuda|mps|cpu")
 
-    image_dir: str = "gambar"
-    qdrant_path: str = "data/qdrant-base"
+    image_dir: str = str(DEFAULT_IMAGE_DIR)
+    qdrant_url: str | None = "http://127.0.0.1:6333"
+    qdrant_api_key: str = ""
+    qdrant_prefer_grpc: bool = False
+    qdrant_grpc_port: int = 6334
+    qdrant_timeout_seconds: int = 30
+    qdrant_path: str = str(BACKEND_ROOT / "data" / "qdrant-base")
     qdrant_collection: str = "pantes_images_base"
-    index_root: str = "data/indexes"
-    current_index_pointer: str = "data/indexes/current.json"
+    index_root: str = str(BACKEND_ROOT / "data" / "indexes")
+    current_index_pointer: str = str(BACKEND_ROOT / "data" / "indexes" / "current.json")
 
     default_top_k: int = 5
     max_top_k: int = 20
@@ -47,8 +61,26 @@ class Settings(BaseSettings):
     enc_key_dec: str = ""
     firebase_storage_url: str = ""
     firebase_service_account_file: str = ""
-    firebase_manifest_path: str = "data/firebase_images.json"
+    firebase_manifest_path: str = str(BACKEND_ROOT / "data" / "firebase_images.json")
     firebase_query_timeout_seconds: int = 15
 
 
 settings = Settings()
+
+
+def _resolve_backend_path(value: str) -> str:
+    path = Path(value)
+    return str(path if path.is_absolute() else (BACKEND_ROOT / path).resolve())
+
+
+for _path_field in (
+    "image_dir",
+    "qdrant_path",
+    "index_root",
+    "current_index_pointer",
+    "firebase_manifest_path",
+    "firebase_service_account_file",
+):
+    _path_value = getattr(settings, _path_field)
+    if _path_value:
+        setattr(settings, _path_field, _resolve_backend_path(_path_value))

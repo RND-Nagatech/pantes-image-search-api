@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from app.config import settings
 from app.embedder import ImageEmbedder
 from app.image_utils import ImageValidationError, validate_image_upload
-from app.local_catalog import BARCODE_PATTERN, catalog_images
+from app.local_catalog import BARCODE_PATTERN, catalog_image_path
 from app.metrics import CACHE_HIT_COUNT, REQUEST_COUNT, REQUEST_LATENCY, metrics_response
 from app.product_service import lookup_catalog_items, validate_barcodes
 from app.qdrant_store import QdrantStore
@@ -63,6 +63,22 @@ def _center_database():
     return state.mongo_client[settings.mongo_center_db]
 
 
+def _lookup_stock_products(barcodes: list[str]) -> list[dict[str, Any]]:
+    try:
+        return lookup_catalog_items(
+            _center_database(), barcodes, key=settings.enc_key_dec,
+            barcode_field=settings.mongo_field_barcode,
+            barang_collection=settings.mongo_tm_barang_collection,
+            dept_collection=settings.mongo_tm_dept_collection,
+            timeout_ms=settings.mongo_query_timeout_ms,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Center stock lookup failed")
+        raise HTTPException(status_code=503, detail="Stok database pusat belum bisa diperiksa. Coba lagi.") from exc
+
+
 def create_app(load_models_on_startup: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -73,7 +89,15 @@ def create_app(load_models_on_startup: bool = True) -> FastAPI:
         state.readiness_reason = None
         if load_models_on_startup:
             try:
-                store = QdrantStore(settings.qdrant_path, settings.qdrant_collection)
+                store = QdrantStore(
+                    settings.qdrant_path,
+                    settings.qdrant_collection,
+                    url=settings.qdrant_url,
+                    api_key=settings.qdrant_api_key,
+                    prefer_grpc=settings.qdrant_prefer_grpc,
+                    grpc_port=settings.qdrant_grpc_port,
+                    timeout=settings.qdrant_timeout_seconds,
+                )
                 model_version = f"{settings.model_name}@{settings.model_revision or 'main'}"
                 ready, index_version = store.index_info(model_version)
                 if ready and index_version:
@@ -82,17 +106,23 @@ def create_app(load_models_on_startup: bool = True) -> FastAPI:
                     state.embedder = ImageEmbedder(
                         settings.model_name, settings.model_revision, device=settings.device
                     )
-                    state.search_service = SearchService(state.embedder, store, index_version)
+                    state.search_service = SearchService(
+                        state.embedder, store, index_version, catalog_lookup=_lookup_stock_products
+                    )
                 else:
                     store.close()
                     state.readiness_reason = (
-                        "Indeks gambar belum siap. Hentikan backend, jalankan "
-                        "python scripts/index_qdrant.py --replace dari folder backend, lalu restart backend."
+                        "Indeks gambar belum siap. Pastikan Qdrant aktif, lalu jalankan "
+                        "python scripts/index_qdrant.py --replace dari folder pantes-image-search-api, kemudian restart backend."
                     )
                     logger.warning("Qdrant catalog is empty or incompatible; run scripts/index_qdrant.py")
             except Exception:
                 logger.exception("Search service could not be initialized")
-                state.readiness_reason = "Backend pencarian belum siap. Periksa log startup backend."
+                endpoint = settings.qdrant_url or settings.qdrant_path
+                state.readiness_reason = (
+                    f"Backend pencarian belum siap. Periksa koneksi Qdrant di {endpoint} "
+                    "dan log startup backend."
+                )
                 if state.qdrant_store:
                     state.qdrant_store.close()
                     state.qdrant_store = None
@@ -178,6 +208,9 @@ def create_app(load_models_on_startup: bool = True) -> FastAPI:
         except TimeoutError as exc:
             REQUEST_COUNT.labels(status="timeout").inc()
             raise HTTPException(status_code=504, detail="Search timeout") from exc
+        except HTTPException:
+            REQUEST_COUNT.labels(status="stock_unavailable").inc()
+            raise
         except ImageValidationError as exc:
             REQUEST_COUNT.labels(status="validation_error").inc()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -227,13 +260,13 @@ def create_app(load_models_on_startup: bool = True) -> FastAPI:
         if not BARCODE_PATTERN.fullmatch(barcode):
             raise HTTPException(status_code=400, detail="Barcode tidak valid")
         try:
-            image = catalog_images(settings.image_dir).get(barcode)
+            image = catalog_image_path(settings.image_dir, barcode)
         except (FileNotFoundError, ValueError):
             image = None
         if image is None:
             raise HTTPException(status_code=404, detail="Gambar belum tersedia")
         return FileResponse(path=image, media_type=guess_type(image.name)[0] or "application/octet-stream", headers={
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, max-age=86400",
             "X-Content-Type-Options": "nosniff",
         })
 

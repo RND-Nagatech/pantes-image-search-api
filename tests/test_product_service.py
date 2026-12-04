@@ -67,19 +67,20 @@ def test_catalog_lookup_returns_only_center_fields_and_decrypted_name():
     key = "abc"
     encrypted = encrypt_legacy_ascii("Cincin", key)
     barang = FakeCollection([{
-        "kode_barcode": "00000001", "kode_dept": "CN", "stock_on_hand": "0",
+        "kode_barcode": "00000001", "kode_dept": "CN", "stock_on_hand": "1",
         "nama_barang": "SECRET", "kode_toko": "R16-36",
     }])
     dept = FakeCollection([{"kode_dept": "CN", "nama_dept": encrypted}])
     rows = lookup_catalog_items({"tm_barang": barang, "tm_dept": dept}, ["00000001"], key=key)
 
     assert rows == [{
-        "barcode": "00000001", "status": "ok", "total_items": 1,
-        "items": [{"kode_dept": "CN", "nama_jenis": "Cincin", "stock_on_hand": 0}],
+        "barcode": "00000001", "status": "ok", "total_items": 1, "total_stock": 1,
+        "items": [{"kode_dept": "CN", "nama_jenis": "Cincin", "stock_on_hand": 1}],
     }]
     assert "nama_barang" not in barang.calls[0][1]
     assert "kode_toko" not in barang.calls[0][1]
     assert encrypted not in json.dumps(rows)
+    assert barang.calls[0][0]["stock_on_hand"] == {"$in": [1, "1", "1.0"]}
     assert dept.calls[0][0] == {"kode_dept": {"$in": ["CN"]}}
 
 
@@ -87,7 +88,7 @@ def test_catalog_lookup_falls_back_to_tm_barang_name_and_hides_ciphertext():
     key = "abc"
     encrypted = encrypt_legacy_ascii("Gelang", key)
     barang = FakeCollection([{
-        "kode_barcode": 123, "kode_dept": "GL", "nama_jenis": encrypted, "stock_on_hand": 2,
+        "kode_barcode": 123, "kode_dept": "GL", "nama_jenis": encrypted, "stock_on_hand": 1,
     }])
     database = {"tm_barang": barang, "tm_dept": FakeCollection([])}
     assert lookup_catalog_items(database, ["123"], key=key)[0]["items"][0]["nama_jenis"] == "Gelang"
@@ -103,12 +104,15 @@ def test_catalog_lookup_keeps_multiple_center_rows_separate():
     barang = FakeCollection([
         {"kode_barcode": "123", "kode_dept": "CN", "stock_on_hand": 0},
         {"kode_barcode": "123", "kode_dept": "CN", "stock_on_hand": 4},
+        {"kode_barcode": "123", "kode_dept": "CN", "stock_on_hand": 1},
+        {"kode_barcode": "123", "kode_dept": "CN", "stock_on_hand": "1.0"},
     ])
     dept = FakeCollection([{"kode_dept": "CN", "nama_dept": encrypt_legacy_ascii("Cincin", key)}])
     result = lookup_catalog_items({"tm_barang": barang, "tm_dept": dept}, ["123"], key=key)[0]
     assert result["status"] == "ok"
     assert result["total_items"] == 2
-    assert [item["stock_on_hand"] for item in result["items"]] == [0, 4]
+    assert result["total_stock"] == 2
+    assert [item["stock_on_hand"] for item in result["items"]] == [1, 1]
 
 
 def test_missing_key_returns_partial_without_encrypted_names():

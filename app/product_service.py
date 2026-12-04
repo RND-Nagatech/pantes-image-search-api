@@ -51,12 +51,36 @@ def _number(value: object) -> int | float | None:
     return int(number) if number.is_integer() else number
 
 
+def _group_barcode_rows(
+    rows: list[dict[str, Any]], barcodes: list[str], aliases: tuple[str, ...]
+) -> dict[str, list[dict[str, Any]]]:
+    """Match string and numeric barcode aliases in linear time for bulk lookups."""
+    grouped: dict[str, list[dict[str, Any]]] = {barcode: [] for barcode in barcodes}
+    numeric: dict[int, list[str]] = {}
+    for barcode in barcodes:
+        if barcode.isascii() and barcode.isdigit():
+            numeric.setdefault(int(barcode), []).append(barcode)
+    for row in rows:
+        matched: set[str] = set()
+        for alias in aliases:
+            value = row.get(alias)
+            if isinstance(value, str) and value.strip() in grouped:
+                matched.add(value.strip())
+            elif isinstance(value, int):
+                matched.update(numeric.get(value, []))
+        for barcode in matched:
+            grouped[barcode].append(row)
+    return grouped
+
+
 def _fetch_barcode_rows(
     collection: Any,
     barcodes: list[str],
     aliases: tuple[str, ...],
     projection: dict[str, int],
     timeout_ms: int,
+    *,
+    stock_one_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Query the configured barcode field first, then fall back per alias.
 
@@ -64,16 +88,34 @@ def _fetch_barcode_rows(
     field is indexed in the production `tm_barang` collection.
     """
     candidates = list(dict.fromkeys(candidate for barcode in barcodes for candidate in _barcode_candidates(barcode)))
-    rows = list(collection.find(
-        {aliases[0]: {"$in": candidates}},
-        projection=projection,
-        max_time_ms=timeout_ms,
-    ))
+
+    def fetch(alias: str, values: list[str | int], *, presence_only: bool = False) -> list[dict[str, Any]]:
+        fetched = []
+        for offset in range(0, len(values), 1000):
+            query: dict[str, Any] = {alias: {"$in": values[offset:offset + 1000]}}
+            if stock_one_only and not presence_only:
+                query["stock_on_hand"] = {"$in": [1, "1", "1.0"]}
+            fields = {"_id": 0, alias: 1} if presence_only else projection
+            fetched.extend(collection.find(query, projection=fields, max_time_ms=timeout_ms))
+        if stock_one_only and not presence_only:
+            fetched = [row for row in fetched if _number(row.get("stock_on_hand")) == 1]
+        return fetched
+
+    rows = fetch(aliases[0], candidates)
+    primary_groups = _group_barcode_rows(rows, barcodes, aliases[:1])
     covered = {
-        barcode
-        for barcode in barcodes
-        if any(_matches(row, barcode, aliases[:1]) for row in rows)
+        barcode for barcode, matched in primary_groups.items() if matched
     }
+    if stock_one_only and len(aliases) > 1:
+        # Out-of-stock primary barcodes must not trigger expensive alias scans.
+        missing = [barcode for barcode in barcodes if barcode not in covered]
+        missing_candidates = list(dict.fromkeys(
+            candidate for barcode in missing for candidate in _barcode_candidates(barcode)
+        ))
+        presence = fetch(aliases[0], missing_candidates, presence_only=True)
+        covered.update(
+            barcode for barcode, matched in _group_barcode_rows(presence, missing, aliases[:1]).items() if matched
+        )
 
     for alias in aliases[1:]:
         missing = [barcode for barcode in barcodes if barcode not in covered]
@@ -82,21 +124,11 @@ def _fetch_barcode_rows(
         alias_candidates = list(dict.fromkeys(
             candidate for barcode in missing for candidate in _barcode_candidates(barcode)
         ))
-        fallback_rows = list(collection.find(
-            {alias: {"$in": alias_candidates}},
-            projection=projection,
-            max_time_ms=timeout_ms,
-        ))
-        matched_fallback_rows = [
-            row for row in fallback_rows
-            if any(_matches(row, barcode, (alias,)) for barcode in missing)
-        ]
-        rows.extend(matched_fallback_rows)
-        covered.update(
-            barcode
-            for barcode in missing
-            if any(_matches(row, barcode, (alias,)) for row in matched_fallback_rows)
-        )
+        fallback_rows = fetch(alias, alias_candidates)
+        fallback_groups = _group_barcode_rows(fallback_rows, missing, (alias,))
+        matched_ids = {id(row) for matched in fallback_groups.values() for row in matched}
+        rows.extend(row for row in fallback_rows if id(row) in matched_ids)
+        covered.update(barcode for barcode, matched in fallback_groups.items() if matched)
     return rows
 
 
@@ -162,11 +194,14 @@ def lookup_catalog_items(
     timeout_ms: int = 10000,
     max_per_barcode: int = 20,
 ) -> list[dict[str, Any]]:
-    """Read only the requested catalog fields from the center database."""
+    """Read catalog rows with stock exactly one from the center database."""
     aliases = tuple(dict.fromkeys((barcode_field, *BARCODE_ALIASES)))
     projection = {field: 1 for field in (*aliases, "kode_dept", "nama_jenis", "stock_on_hand")}
     projection["_id"] = 0
-    rows = _fetch_barcode_rows(database[barang_collection], barcodes, aliases, projection, timeout_ms)
+    rows = _fetch_barcode_rows(
+        database[barang_collection], barcodes, aliases, projection, timeout_ms, stock_one_only=True
+    )
+    grouped_rows = _group_barcode_rows(rows, barcodes, aliases)
 
     codes = sorted({str(row.get("kode_dept") or "").strip() for row in rows} - {""})
     departments: dict[str, object] = {}
@@ -183,7 +218,7 @@ def lookup_catalog_items(
 
     results: list[dict[str, Any]] = []
     for barcode in barcodes:
-        matched = [row for row in rows if _matches(row, barcode, aliases)]
+        matched = grouped_rows[barcode]
         items: list[dict[str, Any]] = []
         for row in matched[:max_per_barcode]:
             code = str(row.get("kode_dept") or "").strip() or None
@@ -200,5 +235,8 @@ def lookup_catalog_items(
             for item in items
         )
         status = "not_found" if not matched else "partial" if len(matched) > max_per_barcode or incomplete else "ok"
-        results.append({"barcode": barcode, "status": status, "items": items, "total_items": len(matched)})
+        results.append({
+            "barcode": barcode, "status": status, "items": items,
+            "total_items": len(matched), "total_stock": len(matched),
+        })
     return results
